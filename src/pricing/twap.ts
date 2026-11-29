@@ -1,6 +1,7 @@
 import { pgPool } from '../db'
 import { activeNetwork, config, type NetworkName } from '../config'
 import type { DecimalFormat } from '../utils/decimals'
+import { getOnChainSources } from '../ingest/venues'
 
 // ─── TWAP — Time-Weighted Average Price ───────────────────────────────────────
 // Computed by averaging the midpoints of successive price points weighted by
@@ -105,6 +106,11 @@ export async function computeTWAP(
   // Row times come back as timestamptz so they are read on the same basis as
   // the bounds whatever the process time zone.
   //
+  // Only on-chain venues are read (#652, #644), in the window AND for the
+  // carry-in: an exchange row (KuCoin, Gate.io, coinbase_cex) shares the
+  // pair's pair_key, and a TWAP weighs each row by time rather than volume, so
+  // even a zero-volume ticker quote would move it.
+  //
   // Rows: up to 1 prior carry-in observation within carryInMinutes before
   // window_start, plus all half-open in-window observations [window_start, window_end).
   const result = await pgPool.query(
@@ -117,6 +123,7 @@ export async function computeTWAP(
        FROM price_points, bounds b
        WHERE pair_key = $1
          AND network = $3
+         AND source = ANY($5)
          AND COALESCE(observed_at, timestamp) >= b.window_start - ($4 || ' minutes')::interval
          AND COALESCE(observed_at, timestamp) < b.window_start
        ORDER BY COALESCE(observed_at, timestamp) DESC
@@ -127,6 +134,7 @@ export async function computeTWAP(
        FROM price_points, bounds b
        WHERE pair_key = $1
          AND network = $3
+         AND source = ANY($5)
          AND COALESCE(observed_at, timestamp) >= b.window_start
          AND COALESCE(observed_at, timestamp) < b.window_end
        ORDER BY COALESCE(observed_at, timestamp) ASC
@@ -141,7 +149,7 @@ export async function computeTWAP(
      FROM bounds b
      LEFT JOIN series s ON TRUE
      ORDER BY s.observed_at ASC NULLS FIRST`,
-    [pairKey, windowMinutes, network, carryInMinutes]
+    [pairKey, windowMinutes, network, carryInMinutes, getOnChainSources()]
   )
 
   const clock = result.rows[0]
@@ -365,13 +373,17 @@ export async function computeVWAP(
              ORDER BY COALESCE(observed_at, timestamp) ASC`
     params = [pairKey, windowMinutes, options.source, network]
   } else {
+    // Every on-chain venue and no exchange, as in computeTWAP above. A zero-
+    // volume exchange row adds nothing to the weighted sum, but it would still
+    // count as a sample, take part in outlier rejection and set the freshness.
     query = `SELECT price::numeric as price, base_volume::numeric as volume, COALESCE(observed_at, timestamp) as observed_at, timestamp
              FROM price_points
              WHERE pair_key = $1
                AND network = $3
+               AND source = ANY($4)
                AND COALESCE(observed_at, timestamp) > NOW() - ($2 || ' minutes')::interval
              ORDER BY COALESCE(observed_at, timestamp) ASC`
-    params = [pairKey, windowMinutes, network]
+    params = [pairKey, windowMinutes, network, getOnChainSources()]
   }
 
   const result = await pgPool.query(query, params)
