@@ -21,9 +21,15 @@ const { mockQuery, mockGetCachedPrice, mockGetBestRoute } = vi.hoisted(() => ({
   mockGetBestRoute: vi.fn(),
 }))
 
-vi.mock('../db', () => ({
-  pgPool: { query: mockQuery },
-}))
+// computeTWAP takes its window bounds from the database clock (#650). The
+// fake below has no clock of its own, so it is wrapped the way the other TWAP
+// suites are: the bounds come from the (faked) system clock.
+vi.mock('../db', async () => {
+  const { withTwapDbClock } = await import('../../tests/support/twapDbClock')
+  return {
+  pgPool: { query: withTwapDbClock(mockQuery) },
+}
+})
 
 vi.mock('../redis', () => ({
   getCachedPrice: mockGetCachedPrice,
@@ -114,12 +120,17 @@ function visibleRows(sql: string, params: unknown[]): Row[] {
   const anySource = bound(/source\s*=\s*ANY\(\$(\d+)\)/) as string[] | undefined
   const oneSource = bound(/source\s*=\s*\$(\d+)/)
   const literalSource = /source\s*=\s*'([^']+)'/.exec(sql)?.[1]
-  const windowMinutes = bound(/NOW\(\)\s*-\s*\(\$(\d+)\s*\|\|\s*' minutes'\)/)
+  // Either `NOW() - ($n || ' minutes')` or, in the TWAP query, the same
+  // subtraction from a truncated NOW(): `date_trunc('milliseconds', NOW()) - ($n || ' minutes')`.
+  const windowMinutes = bound(/NOW\(\)\)?\s*-\s*\(\$(\d+)\s*\|\|\s*' minutes'\)/)
   const windowHours = /NOW\(\)\s*-\s*INTERVAL\s*'(\d+) hours?'/.exec(sql)?.[1]
 
   // A source predicate this fake does not understand would be ignored and
   // read as "no filter"; fail instead, so the test cannot pass by accident.
-  const sourcePredicates = sql.match(/\bsource\s*(=|<>|!=|in\b|not\b)/gi) ?? []
+  // The same predicate repeated (the TWAP query filters its carry-in row and
+  // its in-window rows by one list) is one predicate, so they are counted by
+  // their text, operand included.
+  const sourcePredicates = [...new Set(sql.match(/\bsource\s*(=|<>|!=|in\b|not\b)\s*\S+/gi) ?? [])]
   const understood = [anySource, oneSource, literalSource].filter((v) => v !== undefined).length
   if (sourcePredicates.length > understood) {
     throw new Error(`fake price_points cannot evaluate the source filter in: ${sql}`)
@@ -179,6 +190,11 @@ async function fakeQuery(sql: string, params: unknown[] = []) {
   }
   if (sql.includes('SELECT price::numeric as price, base_volume::numeric as volume')) {
     return { rows: rows.map((r) => ({ price: r.price, volume: r.baseVolume, timestamp: r.timestamp, observed_at: r.timestamp })) }
+  }
+  // The TWAP query: a carry-in row plus the in-window rows. The fake models
+  // the in-window rows only, which is all this comparison needs.
+  if (/carry_in/.test(sql)) {
+    return { rows: rows.map((r) => ({ price: r.price, timestamp: r.timestamp, observed_at: r.timestamp })) }
   }
   if (sql.includes('SELECT price::numeric as price, timestamp')) {
     return { rows: rows.map((r) => ({ price: r.price, timestamp: r.timestamp, observed_at: r.timestamp })) }
@@ -290,7 +306,10 @@ describe('a coinbase_cex row cannot change /price, the TWAP or the last-trade ag
     expect(before.twap.sampleCount).toBe(3)
 
     // Newer than every on-chain trade, and priced differently from all of them.
-    table.push(row('coinbase_cex', '0.1030', baseVolume, 0.5, 'coinbase:XLM-USDC'))
+    // Ten minutes old, not seconds: the TWAP weighs a price by how long it
+    // stood (#650), so a row that has only just arrived would barely move it
+    // whether or not it was counted. Ten minutes gives it real weight.
+    table.push(row('coinbase_cex', '0.1030', baseVolume, 10, 'coinbase:XLM-USDC'))
 
     const after = await snapshot()
     expect(after).toEqual(before)
@@ -299,12 +318,14 @@ describe('a coinbase_cex row cannot change /price, the TWAP or the last-trade ag
   it('does change them for an on-chain row of the same shape, so the comparison is not vacuous', async () => {
     const before = await snapshot()
 
-    table.push(row('SDEX', '0.1030', '1000', 0.5))
+    // The same row as above in every respect but its source.
+    table.push(row('SDEX', '0.1030', '1000', 10))
 
     const after = await snapshot()
-    expect(after.price.lastTradeAgeSeconds).toBe(30)
+    expect(after.price.lastTradeAgeSeconds).toBe(10 * 60)
     expect(after.price.lastTradeAgeSeconds).not.toBe(before.price.lastTradeAgeSeconds)
-    expect(after.price.vwap1m).not.toBe(before.price.vwap1m)
+    // (The one-minute VWAP is not compared: a ten-minute-old row is outside it.)
+    expect(after.price).not.toEqual(before.price)
     expect(after.twap.twap).not.toBe(before.twap.twap)
     expect(after.twap.sampleCount).toBe(4)
     expect(after.vwap.vwap).not.toBe(before.vwap.vwap)
