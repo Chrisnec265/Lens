@@ -442,8 +442,15 @@ describe('TWAP continuous window weighting & carry-in (#650)', () => {
     mockQuery.mockResolvedValue({ rows: [] })
     await computeTWAP('XLM/USDC', 5, { network: 'testnet' })
     await computeTWAP('XLM/USDC', 1440, { network: 'testnet' })
-    expect(mockQuery.mock.calls[0][1]).toEqual(['XLM/USDC', 5, 'testnet', 15])
-    expect(mockQuery.mock.calls[1][1]).toEqual(['XLM/USDC', 1440, 'testnet', 180])
+    // The fifth parameter is the list of on-chain sources (#652, #644).
+    expect(mockQuery.mock.calls[0][1].slice(0, 4)).toEqual(['XLM/USDC', 5, 'testnet', 15])
+    expect(mockQuery.mock.calls[1][1].slice(0, 4)).toEqual(['XLM/USDC', 1440, 'testnet', 180])
+    const sources = mockQuery.mock.calls[0][1][4]
+    expect(sources).toContain('SDEX')
+    expect(sources).not.toContain('coinbase_cex')
+    // Both the carry-in row and the in-window rows are limited to them.
+    const sql = String(mockQuery.mock.calls[0][0])
+    expect(sql.match(/source = ANY\(\$5\)/g)).toHaveLength(2)
   })
 
   it('weights against the window bounds the query returns, not the process clock', async () => {
